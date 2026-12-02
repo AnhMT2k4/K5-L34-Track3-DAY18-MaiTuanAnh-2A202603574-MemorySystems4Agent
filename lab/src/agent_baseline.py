@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from config import LabConfig, load_config
-from memory_store import estimate_tokens
+from memory_store import estimate_tokens, extract_profile_updates
 from model_provider import build_chat_model
 
 
@@ -16,45 +16,30 @@ class SessionState:
 
 
 class BaselineAgent:
-    """TODO CP2: implement Agent A.
-
-    Requirements:
-    - Within-session memory only
-    - No persistent `User.md`
-    - Should forget long-term facts across new threads
-    """
+    """Agent A: within-session memory only, no persistent User.md, no compaction."""
 
     def __init__(self, config: LabConfig | None = None, force_offline: bool = False) -> None:
         self.config = config or load_config()
         self.force_offline = force_offline
         self.sessions: dict[str, SessionState] = {}
-
-        # (Tuỳ chọn, bonus) bật live mode khi config cho phép, ví dụ:
-        # if not force_offline and self.config.live_mode:
-        #     self.langchain_agent = self._maybe_build_langchain_agent()
         self.langchain_agent = None
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP2: return the agent response and token accounting.
-
-        Pseudocode:
-        - If a live agent exists, call the live path.
-        - Otherwise use a deterministic offline path.
-
-        Return contract (dùng chung cho benchmark và chấm tự động):
-        - trả về `dict` có ít nhất key `"response"` (str): câu trả lời của agent
-        - có thể thêm key khác, ví dụ `"prompt_tokens"`, `"mode"`
-        """
-
-        raise NotImplementedError
+        """Return the agent response and token accounting."""
+        if self.langchain_agent is not None and not self.force_offline:
+            # Live mode path (optional bonus)
+            pass
+        return self._reply_offline(thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
-        # TODO CP2: return cumulative agent token count for one thread.
-        raise NotImplementedError
+        """Return cumulative agent token count for one thread."""
+        session = self.sessions.get(thread_id)
+        return session.token_usage if session else 0
 
     def prompt_token_usage(self, thread_id: str) -> int:
-        # TODO CP2: estimate how much prompt context this baseline kept processing.
-        raise NotImplementedError
+        """Return cumulative prompt context tokens processed for one thread."""
+        session = self.sessions.get(thread_id)
+        return session.prompt_tokens_processed if session else 0
 
     def compaction_count(self, thread_id: str) -> int:
         # Baseline has no compact memory.
@@ -65,23 +50,58 @@ class BaselineAgent:
         return 0
 
     def _reply_offline(self, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP2: implement a simple offline behavior.
+        """Deterministic offline baseline using only current thread history."""
+        session = self.sessions.setdefault(thread_id, SessionState())
+        session.messages.append({"role": "user", "content": message})
 
-        Suggested behavior:
-        - Store the new user message in the session
-        - Generate a short deterministic reply
-        - Update token counts
-        - Never remember facts across different thread ids
-        """
+        prompt_tokens = sum(estimate_tokens(m["content"]) for m in session.messages)
+        reply_text = self._generate_in_session_reply(session.messages[:-1], message)
 
-        raise NotImplementedError
+        session.messages.append({"role": "assistant", "content": reply_text})
+        session.token_usage += estimate_tokens(message) + estimate_tokens(reply_text)
+        session.prompt_tokens_processed += prompt_tokens
+
+        return {
+            "response": reply_text,
+            "prompt_tokens": prompt_tokens,
+            "mode": "offline",
+        }
+
+    def _generate_in_session_reply(self, history: list[dict[str, str]], message: str) -> str:
+        low = message.casefold()
+        is_question = "?" in message or any(
+            kw in low for kw in ("tên gì", "ở đâu", "nghề gì", "style", "đồ uống", "món ăn", "nuôi", "nhắc lại")
+        )
+        if not is_question:
+            return "Đã ghi nhận trong phiên hiện tại."
+
+        facts: dict[str, str] = {}
+        for msg in history:
+            if msg.get("role") == "user":
+                facts.update(extract_profile_updates(msg.get("content", "")))
+
+        if not facts:
+            return "Mình chưa có thông tin đó trong phiên hội thoại hiện tại."
+
+        parts: list[str] = []
+        if "tên" in low and "name" in facts:
+            parts.append(f"Tên bạn là {facts['name']}")
+        if ("ở đâu" in low or "nơi ở" in low) and "location" in facts:
+            parts.append(f"nơi ở là {facts['location']}")
+        if "nghề" in low and "profession" in facts:
+            parts.append(f"nghề nghiệp là {facts['profession']}")
+        if "style" in low and "response_style" in facts:
+            parts.append(f"style trả lời là {facts['response_style']}")
+        if "đồ uống" in low and "favorite_drink" in facts:
+            parts.append(f"đồ uống yêu thích là {facts['favorite_drink']}")
+        if "món ăn" in low and "favorite_food" in facts:
+            parts.append(f"món ăn yêu thích là {facts['favorite_food']}")
+        if "nuôi" in low and "pet" in facts:
+            parts.append(f"thú cưng là {facts['pet']}")
+
+        if not parts:
+            return "Mình chưa có thông tin đó trong phiên hội thoại hiện tại."
+        return "Trong phiên này mình nhớ: " + ", ".join(parts) + "."
 
     def _maybe_build_langchain_agent(self):
-        """TUỲ CHỌN (bonus live mode) — bỏ qua được nếu chỉ làm offline.
-
-        Optionally wire `create_agent` + `InMemorySaver` here.
-
-        Use `build_chat_model(self.config.model)` so the baseline can run with any supported provider.
-        """
-
-        raise NotImplementedError
+        raise NotImplementedError("Live mode is optional bonus; offline mode is active.")
